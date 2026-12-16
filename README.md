@@ -14,6 +14,8 @@ A Discord bot that posts a message when a watched Steam Workshop item is updated
 
 Each notification has the mod title, thumbnail, update time, a link, the mod's size (and how much it changed since the last update), and the newest changelog entry when Steam's changelog page can be read.
 
+Follow this Link https://discord.com/oauth2/authorize?client_id=1565850384658993203 to install the bot on your server directly.
+
 ## Commands
 
 All commands need the *Manage Server* permission by default (adjustable in Server Settings → Integrations).
