@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import aiohttp
@@ -11,6 +12,8 @@ from .store import Store, WatchedMod
 
 
 MAX_PRESET_BYTES = 2_000_000
+MAX_MESSAGE_LENGTH = 500
+ROLE_MENTION = re.compile(r"<@&(\d+)>")
 REQUIRED_PERMISSIONS = {"view_channel": "View Channel", "send_messages": "Send Messages", "embed_links": "Embed Links"}
 
 
@@ -30,6 +33,35 @@ def permission_hint(channel: discord.abc.GuildChannel, guild: discord.Guild, mis
     )
 
 
+def unpingable_roles(
+    guild: discord.Guild, text: str | None, channel: discord.abc.GuildChannel | None = None
+) -> list[str]:
+    """Roles mentioned in text that the bot can name but not ping: the role is not mentionable
+    and the bot lacks the Mention @everyone, @here, and All Roles permission."""
+    if not text:
+        return []
+    perms = channel.permissions_for(guild.me) if channel else guild.me.guild_permissions
+    if perms.mention_everyone:
+        return []
+    names = []
+    for role_id in dict.fromkeys(int(i) for i in ROLE_MENTION.findall(text)):
+        role = guild.get_role(role_id)
+        if role is not None and not role.mentionable:
+            names.append(role.name)
+    return names
+
+
+def ping_hint(roles: list[str], shown: int = 5) -> str:
+    # Role names are up to 100 characters; list only a few so the reply stays within Discord's limits.
+    names = ", ".join(roles[:shown])
+    if len(roles) > shown:
+        names += f" and {len(roles) - shown} more"
+    return (
+        f"⚠️ I can't ping **{names}**. In Server Settings → Roles, turn on "
+        "*Allow anyone to @mention this role*, or give me the *Mention @everyone, @here, and All Roles* permission."
+    )
+
+
 def channel_health(guild: discord.Guild, channel_id: int | None) -> tuple[bool, str]:
     """Whether update notifications can be delivered, and a line saying why (not)."""
     if channel_id is None:
@@ -44,10 +76,17 @@ def channel_health(guild: discord.Guild, channel_id: int | None) -> tuple[bool, 
 
 
 def build_status_embed(
-    poller: Poller, guild: discord.Guild, channel_id: int | None, mod_count: int, missing: list[WatchedMod]
+    poller: Poller,
+    guild: discord.Guild,
+    channel_id: int | None,
+    mod_count: int,
+    missing: list[WatchedMod],
+    notify_message: str | None = None,
 ) -> discord.Embed:
     channel_ok, channel_text = channel_health(guild, channel_id)
-    healthy = channel_ok and not poller.failures and not missing
+    channel = guild.get_channel(channel_id) if channel_id is not None else None
+    unpingable = unpingable_roles(guild, notify_message, channel)
+    healthy = channel_ok and not poller.failures and not missing and not unpingable
     embed = discord.Embed(
         title="Watcher status", colour=discord.Colour.green() if healthy else discord.Colour.orange()
     )
@@ -69,6 +108,9 @@ def build_status_embed(
         steam_text = "✅ Answering"
     embed.add_field(name="Steam", value=steam_text[:1024], inline=False)
     embed.add_field(name="Notification channel", value=channel_text, inline=False)
+    if notify_message:
+        message_text = notify_message if not unpingable else f"{notify_message}\n{ping_hint(unpingable)}"
+        embed.add_field(name="Update message", value=message_text[:1024], inline=False)
     embed.add_field(name="Watched mods", value=str(mod_count))
     if missing:
         lines = "\n".join(f"- [{m.title}]({steam.workshop_url(m.mod_id)}) (`{m.mod_id}`)" for m in missing)
@@ -224,10 +266,34 @@ class WatchGroup(app_commands.Group):
         await self.store.set_channel(interaction.guild_id, channel.id)
         await interaction.response.send_message(f"Updates will be posted in {channel.mention}.", ephemeral=True)
 
+    @app_commands.command(description="Set text posted with each update, e.g. a role to ping")
+    @app_commands.describe(text="Text above each update notification, e.g. @Modders. Leave empty to remove it")
+    async def message(
+        self,
+        interaction: discord.Interaction,
+        text: app_commands.Range[str, 1, MAX_MESSAGE_LENGTH] | None = None,
+    ):
+        text = text.strip() if text else None
+        await self.store.set_message(interaction.guild_id, text or None)
+        if not text:
+            await interaction.response.send_message("Updates will be posted without a message.", ephemeral=True)
+            return
+        reply = f"Updates will be posted with this message:\n{text}"
+        channel_id = await self.store.get_channel(interaction.guild_id)
+        channel = interaction.guild.get_channel(channel_id) if channel_id is not None else None
+        unpingable = unpingable_roles(interaction.guild, text, channel)
+        if unpingable:
+            reply += f"\n{ping_hint(unpingable)}"
+        # Echo the text without pinging anyone.
+        await interaction.response.send_message(
+            reply, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
     @app_commands.command(description="Check that updates can be detected and delivered")
     async def status(self, interaction: discord.Interaction):
         mods = await self.store.list_mods(interaction.guild_id)
         missing = await self.store.missing_mods(interaction.guild_id)
         channel_id = await self.store.get_channel(interaction.guild_id)
-        embed = build_status_embed(self.poller, interaction.guild, channel_id, len(mods), missing)
+        notify_message = await self.store.get_message(interaction.guild_id)
+        embed = build_status_embed(self.poller, interaction.guild, channel_id, len(mods), missing, notify_message)
         await interaction.response.send_message(embed=embed, ephemeral=True)

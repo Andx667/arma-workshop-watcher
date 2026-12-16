@@ -5,8 +5,9 @@ import aiosqlite
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS guilds (
-    guild_id   INTEGER PRIMARY KEY,
-    channel_id INTEGER
+    guild_id       INTEGER PRIMARY KEY,
+    channel_id     INTEGER,
+    notify_message TEXT
 );
 CREATE TABLE IF NOT EXISTS mods (
     guild_id     INTEGER NOT NULL,
@@ -40,6 +41,7 @@ class Subscription:
     last_updated: int
     missing: bool
     file_size: int | None
+    notify_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,11 @@ class Store:
         # Databases created before file sizes were tracked.
         if "file_size" not in columns:
             await db.execute("ALTER TABLE mods ADD COLUMN file_size INTEGER")
+        async with db.execute("PRAGMA table_info(guilds)") as cur:
+            columns = {r["name"] async for r in cur}
+        # Databases created before the update message existed.
+        if "notify_message" not in columns:
+            await db.execute("ALTER TABLE guilds ADD COLUMN notify_message TEXT")
         await db.commit()
         return cls(db)
 
@@ -81,6 +88,19 @@ class Store:
         async with self._db.execute("SELECT channel_id FROM guilds WHERE guild_id = ?", (guild_id,)) as cur:
             row = await cur.fetchone()
         return row["channel_id"] if row else None
+
+    async def set_message(self, guild_id: int, message: str | None) -> None:
+        await self._db.execute(
+            "INSERT INTO guilds (guild_id, notify_message) VALUES (?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET notify_message = excluded.notify_message",
+            (guild_id, message),
+        )
+        await self._db.commit()
+
+    async def get_message(self, guild_id: int) -> str | None:
+        async with self._db.execute("SELECT notify_message FROM guilds WHERE guild_id = ?", (guild_id,)) as cur:
+            row = await cur.fetchone()
+        return row["notify_message"] if row else None
 
     async def add_mod(
         self, guild_id: int, mod_id: int, title: str, last_updated: int, file_size: int | None = None
@@ -163,13 +183,19 @@ class Store:
 
     async def subscriptions(self, mod_id: int) -> list[Subscription]:
         async with self._db.execute(
-            "SELECT m.guild_id, g.channel_id, m.title, m.last_updated, m.missing, m.file_size "
+            "SELECT m.guild_id, g.channel_id, m.title, m.last_updated, m.missing, m.file_size, g.notify_message "
             "FROM mods m LEFT JOIN guilds g ON g.guild_id = m.guild_id WHERE m.mod_id = ?",
             (mod_id,),
         ) as cur:
             return [
                 Subscription(
-                    r["guild_id"], r["channel_id"], r["title"], r["last_updated"], bool(r["missing"]), r["file_size"]
+                    r["guild_id"],
+                    r["channel_id"],
+                    r["title"],
+                    r["last_updated"],
+                    bool(r["missing"]),
+                    r["file_size"],
+                    r["notify_message"],
                 )
                 async for r in cur
             ]
