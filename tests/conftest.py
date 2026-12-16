@@ -11,3 +11,11 @@ def no_workshop_pages(monkeypatch):
         return []
 
     monkeypatch.setattr(steam, "fetch_required_items", fake_required_items)
+
+
+@pytest.fixture(autouse=True)
+def fresh_page_gate(monkeypatch):
+    """Each test gets its own unthrottled, unblocked gate for Workshop pages."""
+    gate = steam.PageGate(interval=0)
+    monkeypatch.setattr(steam, "pages", gate)
+    return gate

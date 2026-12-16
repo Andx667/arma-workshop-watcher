@@ -14,6 +14,8 @@ class DependencyResult:
     """Required items Steam does not know (removed or hidden)."""
     unreadable: list[int] = field(default_factory=list)
     """Mods whose Workshop page could not be read, so their dependencies are unknown."""
+    rate_limited: bool = False
+    """Steam refused Workshop page requests, so the check stopped early."""
 
 
 async def watch_dependencies(
@@ -28,7 +30,7 @@ async def watch_dependencies(
     Raises steam.SteamError if the details of new dependencies cannot be fetched."""
     if graph is None:
         graph = await steam.resolve_dependencies(session, roots)
-    result = DependencyResult(unreadable=list(graph.unreadable))
+    result = DependencyResult(unreadable=list(graph.unreadable), rate_limited=graph.rate_limited)
     edges = graph.edges()
     watched = await store.guild_mod_ids(guild_id)
     new_ids = list(dict.fromkeys(dep for dep, _ in edges if dep not in watched))
@@ -58,6 +60,12 @@ def describe_result(result: DependencyResult, limit: int = 1500) -> str:
         lines.append(f"Also watching {len(result.added)} required mod(s): {names}")
     if result.not_found:
         lines.append(f"Required but not found on Steam: {', '.join(map(str, result.not_found[:20]))}")
-    if result.unreadable:
+    if result.rate_limited:
+        minutes = max(1, round(steam.pages.blocked_for / 60)) if steam.pages.blocked else 15
+        lines.append(
+            f"Steam is limiting how fast I can read Workshop pages, so the required items of "
+            f"{len(result.unreadable)} mod(s) were not checked. Run `/watch deps` again in about {minutes} min."
+        )
+    elif result.unreadable:
         lines.append(f"Could not read the Workshop page of {len(result.unreadable)} mod(s), their dependencies may be missing.")
     return "\n".join(lines)
