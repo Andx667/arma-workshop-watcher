@@ -15,7 +15,8 @@ log = logging.getLogger("bot")
 
 class WatchBot(discord.Client):
     def __init__(self, config: Config):
-        super().__init__(intents=discord.Intents.default())
+        # Messages carry Steam-controlled titles; nothing pings unless a send allows it explicitly.
+        super().__init__(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
         self.config = config
         self.tree = app_commands.CommandTree(self)
         self.store: Store | None = None

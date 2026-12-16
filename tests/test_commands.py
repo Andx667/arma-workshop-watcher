@@ -3,7 +3,7 @@ import asyncio
 import discord
 
 from bot import steam
-from bot.commands import build_status_embed, channel_health, permission_hint, unpingable_roles
+from bot.commands import build_status_embed, channel_health, permission_hint, ping_hint, unpingable_roles
 from bot.poller import Poller
 from bot.store import Store, WatchedMod
 
@@ -154,3 +154,10 @@ def test_message_is_stored_and_migrated(tmp_path):
         await store.close()
 
     asyncio.run(scenario())
+
+
+def test_ping_hint_stays_short_with_many_long_role_names():
+    roles = [f"{i:02d}" + "x" * 98 for i in range(22)]  # as many as fit in a 500-character message
+    hint = ping_hint(roles)
+    assert "and 17 more" in hint and roles[4] in hint and roles[5] not in hint
+    assert len(hint) + 500 + 60 < 2000  # with the echoed message, the reply fits one Discord message

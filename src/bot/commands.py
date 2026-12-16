@@ -51,9 +51,13 @@ def unpingable_roles(
     return names
 
 
-def ping_hint(roles: list[str]) -> str:
+def ping_hint(roles: list[str], shown: int = 5) -> str:
+    # Role names are up to 100 characters; list only a few so the reply stays within Discord's limits.
+    names = ", ".join(roles[:shown])
+    if len(roles) > shown:
+        names += f" and {len(roles) - shown} more"
     return (
-        f"⚠️ I can't ping **{', '.join(roles)}**. In Server Settings → Roles, turn on "
+        f"⚠️ I can't ping **{names}**. In Server Settings → Roles, turn on "
         "*Allow anyone to @mention this role*, or give me the *Mention @everyone, @here, and All Roles* permission."
     )
 
