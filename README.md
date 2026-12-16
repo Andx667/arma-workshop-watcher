@@ -31,7 +31,7 @@ All commands need the *Manage Server* permission by default (adjustable in Serve
 
 If a mod is removed or hidden on Steam, the bot posts one warning and keeps watching.
 
-Dependencies are read from the *Required items* list on each mod's Workshop page and followed recursively. Steam blocks bots that load many Workshop pages quickly, so pages are read one at a time, about 2 seconds apart: checking a large preset takes a few minutes. If Steam still refuses, the bot stops loading pages for 15 minutes and `/watch deps` says when to try again; changelogs are left out of notifications during that time. When a watched mod is updated and now requires a mod that isn't watched yet, the bot starts watching it and says so in the channel. Update notifications for a dependency name the mods that require it.
+Dependencies are the *Required items* of each mod, followed recursively. With `STEAM_API_KEY` set they come from the Steam API, many mods per request; the bot tests the key at startup and logs whether it works. Without a key, or if Steam rejects it, they are read from each mod's Workshop page. Steam blocks bots that load many pages quickly, so pages are read one at a time, about 2 seconds apart: checking a large preset takes a few minutes. If Steam still refuses, the bot stops loading pages for 15 minutes and `/watch deps` says when to try again; changelogs are left out of notifications during that time. When a watched mod is updated and now requires a mod that isn't watched yet, the bot starts watching it and says so in the channel. Update notifications for a dependency name the mods that require it.
 
 ## How it works
 
@@ -49,6 +49,7 @@ State lives in SQLite at `$DATA_DIR/bot.db`.
 | `POLL_INTERVAL_MINUTES` | `10` | |
 | `DATA_DIR` | `/data` | Must be persistent |
 | `LOG_LEVEL` | `INFO` | |
+| `STEAM_API_KEY` | not set | Optional [Steam Web API key](https://steamcommunity.com/dev/apikey). Required items are then read from the Steam API instead of Workshop pages, many mods per request |
 
 ## Discord setup
 

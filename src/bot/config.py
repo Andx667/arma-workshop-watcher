@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -9,6 +9,7 @@ class Config:
     poll_interval_minutes: int
     data_dir: Path
     log_level: str
+    steam_api_key: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, require_token: bool = True) -> "Config":
@@ -20,6 +21,7 @@ class Config:
             poll_interval_minutes=max(1, int(os.environ.get("POLL_INTERVAL_MINUTES", "10"))),
             data_dir=Path(os.environ.get("DATA_DIR", "/data")),
             log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+            steam_api_key=os.environ.get("STEAM_API_KEY", "").strip() or None,
         )
 
     @property

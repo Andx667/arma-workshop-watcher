@@ -4,7 +4,7 @@ import aiohttp
 import discord
 from discord import app_commands
 
-from . import REPO_URL
+from . import REPO_URL, steam
 from .commands import WatchGroup
 from .config import Config
 from .poller import Poller
@@ -28,6 +28,8 @@ class WatchBot(discord.Client):
         self.session = aiohttp.ClientSession(
             headers={"User-Agent": f"arma-workshop-watch (+{REPO_URL})"}
         )
+        steam.api_key = self.config.steam_api_key
+        await steam.check_api_key(self.session)
         self.poller = Poller(
             self, self.store, self.session, self.config.poll_interval_minutes, self.config.heartbeat_path
         )
