@@ -5,6 +5,9 @@ from bot.deps import describe_result, watch_dependencies
 from bot.steam import DependencyGraph, parse_required_items, resolve_dependencies
 from bot.store import Store
 
+# conftest replaces fetch_required_items; keep the real one for the HTTP-level tests.
+REAL_FETCH_REQUIRED_ITEMS = steam.fetch_required_items
+
 WORKSHOP_HTML = """
 <div class="requiredItemsContainer" id="RequiredItems">
   <a href="https://steamcommunity.com/workshop/filedetails/?id=450814997" target="_blank">
@@ -91,3 +94,103 @@ def test_nothing_to_add_is_silent(tmp_path, monkeypatch):
         await store.close()
 
     asyncio.run(scenario())
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class FakeResponse:
+    def __init__(self, status, text=""):
+        self.status = status
+        self._text = text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def text(self):
+        return self._text
+
+
+class FakeSession:
+    def __init__(self, statuses):
+        self.statuses = list(statuses)
+        self.urls = []
+
+    def get(self, url, **kwargs):
+        self.urls.append(url)
+        return FakeResponse(self.statuses.pop(0), WORKSHOP_HTML)
+
+
+def test_rate_limit_stops_requests_until_cooldown(monkeypatch):
+    clock = FakeClock()
+    gate = steam.PageGate(interval=0, cooldown=900, clock=clock)
+    monkeypatch.setattr(steam, "pages", gate)
+    monkeypatch.setattr(steam, "fetch_required_items", REAL_FETCH_REQUIRED_ITEMS)
+    session = FakeSession([200, 429, 200])
+
+    async def scenario():
+        assert await steam.fetch_required_items(session, 1) == [450814997]
+        assert await steam.fetch_required_items(session, 2) is None  # 429 blocks the gate
+        assert gate.blocked and gate.blocked_for == 900
+        assert await steam.fetch_changelog(session, 3) is None  # not even requested
+        assert len(session.urls) == 2
+        clock.now += 901
+        assert await steam.fetch_required_items(session, 4) == [450814997]
+        assert len(session.urls) == 3
+
+    asyncio.run(scenario())
+
+
+def test_gate_spaces_requests(monkeypatch):
+    clock = FakeClock()
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(steam.asyncio, "sleep", fake_sleep)
+    gate = steam.PageGate(interval=2, cooldown=900, clock=clock)
+
+    async def scenario():
+        assert await gate.acquire()
+        clock.now += 0.5
+        assert await gate.acquire()
+        assert await gate.acquire()
+
+    asyncio.run(scenario())
+    assert slept == [1.5, 2]
+
+
+def test_resolve_stops_when_rate_limited(monkeypatch):
+    calls = []
+
+    async def fake_required_items(session, mod_id):
+        calls.append(mod_id)
+        if mod_id == 2:
+            steam.pages.block()
+            return None
+        return {1: [2, 3, 4]}.get(mod_id, [])
+
+    monkeypatch.setattr(steam, "fetch_required_items", fake_required_items)
+    graph = asyncio.run(resolve_dependencies(None, [1]))
+    assert calls == [1, 2]  # 3 and 4 are never requested
+    assert graph.rate_limited
+    assert graph.unreadable == [2, 3, 4]
+
+    text = describe_result(steam_deps_result(graph))
+    assert "Steam is limiting" in text and "3 mod(s)" in text and "15 min" in text
+
+
+def steam_deps_result(graph):
+    from bot.deps import DependencyResult
+
+    return DependencyResult(unreadable=list(graph.unreadable), rate_limited=graph.rate_limited)

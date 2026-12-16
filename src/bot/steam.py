@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import time
 from dataclasses import dataclass
 
 import aiohttp
@@ -13,10 +14,15 @@ CHANGELOG_URL = "https://steamcommunity.com/sharedfiles/filedetails/changelog/{i
 WORKSHOP_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
 
 BATCH_SIZE = 100
-# Upper bound on Workshop pages read while following dependencies, and how many at once.
+# Upper bound on Workshop pages read while following dependencies.
 MAX_DEPENDENCY_LOOKUPS = 300
-DEPENDENCY_CONCURRENCY = 4
 TIMEOUT = aiohttp.ClientTimeout(total=30)
+# steamcommunity.com answers a burst of about ten page requests with HTTP 429, then 403,
+# and keeps refusing for many minutes. Pages are therefore read one at a time with a gap,
+# and after a refusal no page is requested until the cooldown has passed.
+PAGE_INTERVAL_SECONDS = 2.0
+RATE_LIMIT_COOLDOWN_SECONDS = 15 * 60
+RATE_LIMIT_STATUSES = {403, 429}
 
 _URL_ID_RE = re.compile(r"(?:[?&]id=|CommunityFilePage/)(\d+)")
 
@@ -41,12 +47,61 @@ class Changelog:
     text: str
 
 
+class PageGate:
+    """Spaces out requests to steamcommunity.com and holds them back while Steam is refusing them."""
+
+    def __init__(
+        self,
+        interval: float = PAGE_INTERVAL_SECONDS,
+        cooldown: float = RATE_LIMIT_COOLDOWN_SECONDS,
+        clock=time.monotonic,
+    ):
+        self.interval = interval
+        self.cooldown = cooldown
+        self.clock = clock
+        self._next_request = 0.0
+        self._blocked_until = 0.0
+        self._lock: asyncio.Lock | None = None
+
+    @property
+    def blocked(self) -> bool:
+        return self.clock() < self._blocked_until
+
+    @property
+    def blocked_for(self) -> float:
+        """Seconds until requests are allowed again, 0 when not blocked."""
+        return max(0.0, self._blocked_until - self.clock())
+
+    async def acquire(self) -> bool:
+        """Wait for this request's turn. False means Steam is refusing requests, so don't send one."""
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if self.blocked:
+                return False
+            delay = self._next_request - self.clock()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._next_request = self.clock() + self.interval
+            return True
+
+    def block(self) -> None:
+        if not self.blocked:
+            log.warning("Steam is rate limiting Workshop pages, pausing them for %d min", self.cooldown // 60)
+        self._blocked_until = self.clock() + self.cooldown
+
+
+pages = PageGate()
+
+
 @dataclass
 class DependencyGraph:
     requires: dict[int, list[int]]
     """Required items of every mod whose Workshop page could be read."""
     unreadable: list[int]
     """Mods whose page could not be read (or the lookup limit was hit)."""
+    rate_limited: bool = False
+    """Steam refused page requests, so some or all of the unreadable mods were never tried."""
 
     def edges(self) -> list[tuple[int, int]]:
         """(dependency, required_by) pairs."""
@@ -130,22 +185,35 @@ def parse_changelog(html: str) -> Changelog | None:
     return Changelog(headline.get_text(" ", strip=True) if headline else "", text)
 
 
-async def fetch_changelog(session: aiohttp.ClientSession, mod_id: int) -> Changelog | None:
-    """Best effort: any failure just means the notification goes out without a change note."""
+async def fetch_page(session: aiohttp.ClientSession, url: str, what: str) -> str | None:
+    """HTML of a steamcommunity.com page, or None if it could not be read or Steam is rate limiting."""
+    if not await pages.acquire():
+        log.info("Skipping %s, Steam is rate limiting Workshop pages", what)
+        return None
     try:
         async with session.get(
-            CHANGELOG_URL.format(id=mod_id),
+            url,
             timeout=TIMEOUT,
             headers={"Accept-Language": "en"},
             cookies={"Steam_Language": "english"},
         ) as resp:
-            if resp.status != 200:
-                log.warning("Changelog for %s returned HTTP %s", mod_id, resp.status)
+            if resp.status in RATE_LIMIT_STATUSES:
+                log.warning("%s returned HTTP %s", what, resp.status)
+                pages.block()
                 return None
-            return parse_changelog(await resp.text())
+            if resp.status != 200:
+                log.warning("%s returned HTTP %s", what, resp.status)
+                return None
+            return await resp.text()
     except (aiohttp.ClientError, TimeoutError) as exc:
-        log.warning("Changelog for %s failed: %r", mod_id, exc)
+        log.warning("%s failed: %r", what, exc)
         return None
+
+
+async def fetch_changelog(session: aiohttp.ClientSession, mod_id: int) -> Changelog | None:
+    """Best effort: any failure just means the notification goes out without a change note."""
+    html = await fetch_page(session, CHANGELOG_URL.format(id=mod_id), f"Changelog for {mod_id}")
+    return parse_changelog(html) if html is not None else None
 
 
 def parse_required_items(html: str) -> list[int]:
@@ -163,47 +231,40 @@ def parse_required_items(html: str) -> list[int]:
 
 async def fetch_required_items(session: aiohttp.ClientSession, mod_id: int) -> list[int] | None:
     """Required items of a mod, read from its Workshop page. None if the page could not be read."""
-    try:
-        async with session.get(
-            WORKSHOP_URL.format(id=mod_id),
-            timeout=TIMEOUT,
-            headers={"Accept-Language": "en"},
-            cookies={"Steam_Language": "english"},
-        ) as resp:
-            if resp.status != 200:
-                log.warning("Workshop page of %s returned HTTP %s", mod_id, resp.status)
-                return None
-            return [i for i in parse_required_items(await resp.text()) if i != mod_id]
-    except (aiohttp.ClientError, TimeoutError) as exc:
-        log.warning("Workshop page of %s failed: %r", mod_id, exc)
+    html = await fetch_page(session, WORKSHOP_URL.format(id=mod_id), f"Workshop page of {mod_id}")
+    if html is None:
         return None
+    return [i for i in parse_required_items(html) if i != mod_id]
 
 
 async def resolve_dependencies(
     session: aiohttp.ClientSession, roots: list[int], max_lookups: int = MAX_DEPENDENCY_LOOKUPS
 ) -> DependencyGraph:
-    """Follow required items from the roots, level by level, reading each Workshop page at most once."""
+    """Follow required items from the roots, level by level, reading each Workshop page at most once.
+
+    Pages are read one after another (see PageGate). Once Steam starts refusing them, the
+    remaining mods are reported as unreadable instead of being requested."""
     graph = DependencyGraph({}, [])
-    semaphore = asyncio.Semaphore(DEPENDENCY_CONCURRENCY)
     seen: set[int] = set()
     level = list(dict.fromkeys(roots))
-
-    async def lookup(mod_id: int) -> list[int] | None:
-        async with semaphore:
-            return await fetch_required_items(session, mod_id)
 
     while level:
         budget = max_lookups - len(seen)
         batch, skipped = level[:budget], level[budget:]
         graph.unreadable.extend(skipped)
         seen.update(level)
-        results = await asyncio.gather(*(lookup(mod_id) for mod_id in batch))
         next_level: list[int] = []
-        for mod_id, deps in zip(batch, results):
+        for index, mod_id in enumerate(batch):
+            if pages.blocked:
+                graph.rate_limited = True
+                graph.unreadable.extend(batch[index:])
+                return graph
+            deps = await fetch_required_items(session, mod_id)
             if deps is None:
                 graph.unreadable.append(mod_id)
                 continue
             graph.requires[mod_id] = deps
             next_level.extend(d for d in deps if d not in seen and d not in next_level)
         level = next_level
+    graph.rate_limited = pages.blocked
     return graph
