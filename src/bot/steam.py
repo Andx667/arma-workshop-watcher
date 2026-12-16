@@ -10,6 +10,8 @@ from bs4 import BeautifulSoup
 log = logging.getLogger(__name__)
 
 API_URL = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+# Needs a Steam Web API key; returns required items ("children") without reading Workshop pages.
+SERVICE_DETAILS_URL = "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
 CHANGELOG_URL = "https://steamcommunity.com/sharedfiles/filedetails/changelog/{id}"
 WORKSHOP_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
 
@@ -93,6 +95,11 @@ class PageGate:
 
 pages = PageGate()
 
+# Set from STEAM_API_KEY at startup. Without it, required items are read from Workshop pages.
+api_key: str | None = None
+# A mod with a known dependency (ACE3 requires CBA_A3), used to check the key at startup.
+API_CHECK_MOD = 463939057
+
 
 @dataclass
 class DependencyGraph:
@@ -172,6 +179,67 @@ async def fetch_details(session: aiohttp.ClientSession, ids: list[int]) -> dict[
     return result
 
 
+async def fetch_children(session: aiohttp.ClientSession, ids: list[int]) -> dict[int, list[int]]:
+    """Required items of each mod from the keyed Steam API. Mods Steam does not return, or
+    reports as missing or hidden, map to []. Raises SteamError; messages never contain the key."""
+    if not api_key:
+        raise SteamError("No Steam API key configured")
+    result: dict[int, list[int]] = {}
+    for start in range(0, len(ids), BATCH_SIZE):
+        chunk = ids[start : start + BATCH_SIZE]
+        params = {"key": api_key, "includechildren": "true"}
+        for i, mod_id in enumerate(chunk):
+            params[f"publishedfileids[{i}]"] = str(mod_id)
+        try:
+            async with session.get(SERVICE_DETAILS_URL, params=params, timeout=TIMEOUT) as resp:
+                if resp.status in (401, 403):
+                    raise SteamError(f"Steam API rejected the key (HTTP {resp.status})")
+                if resp.status != 200:
+                    raise SteamError(f"Steam API returned HTTP {resp.status}")
+                payload = await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            # The request URL holds the key, so only the error type is reported.
+            raise SteamError(f"Steam API request failed: {type(exc).__name__}") from None
+        for item in payload.get("response", {}).get("publishedfiledetails", []):
+            try:
+                mod_id = int(item["publishedfileid"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            children: list[int] = []
+            if item.get("result") == 1:
+                for child in item.get("children") or []:
+                    try:
+                        child_id = int(child["publishedfileid"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if child_id != mod_id and child_id not in children:
+                        children.append(child_id)
+            result[mod_id] = children
+    for mod_id in ids:
+        result.setdefault(mod_id, [])
+    return result
+
+
+async def check_api_key(session: aiohttp.ClientSession) -> bool:
+    """Try the configured key once. If it does not work, required items are read from Workshop pages."""
+    global api_key
+    if not api_key:
+        log.info("No STEAM_API_KEY set, reading required items from Workshop pages")
+        return False
+    try:
+        children = await fetch_children(session, [API_CHECK_MOD])
+    except SteamError as exc:
+        log.warning("%s; reading required items from Workshop pages instead", exc)
+        api_key = None
+        return False
+    if not children.get(API_CHECK_MOD):
+        log.warning("Steam API returned no required items for a test mod; reading Workshop pages instead")
+        api_key = None
+        return False
+    log.info("Steam API key works, required items are read from the Steam API")
+    return True
+
+
 def parse_changelog(html: str) -> Changelog | None:
     """Newest entry of the Workshop changelog page, or None if the layout is not recognised."""
     entry = BeautifulSoup(html, "html.parser").select_one(".workshopAnnouncement")
@@ -230,20 +298,51 @@ def parse_required_items(html: str) -> list[int]:
 
 
 async def fetch_required_items(session: aiohttp.ClientSession, mod_id: int) -> list[int] | None:
-    """Required items of a mod, read from its Workshop page. None if the page could not be read."""
+    """Required items of a mod, from the Steam API if a key is set, else from its Workshop page.
+    None if neither could be read."""
+    if api_key:
+        try:
+            return (await fetch_children(session, [mod_id]))[mod_id]
+        except SteamError as exc:
+            log.warning("Required items of %s: %s, trying the Workshop page", mod_id, exc)
     html = await fetch_page(session, WORKSHOP_URL.format(id=mod_id), f"Workshop page of {mod_id}")
     if html is None:
         return None
     return [i for i in parse_required_items(html) if i != mod_id]
 
 
+async def _read_level(session: aiohttp.ClientSession, batch: list[int], graph: "DependencyGraph") -> list[int]:
+    """Required items of every mod in batch into graph; returns the mods found."""
+    if api_key:
+        try:
+            children = await fetch_children(session, batch)
+        except SteamError as exc:
+            log.warning("Required items from the Steam API: %s, reading Workshop pages instead", exc)
+        else:
+            graph.requires.update(children)
+            return [d for mod_id in batch for d in children[mod_id]]
+    found: list[int] = []
+    for index, mod_id in enumerate(batch):
+        if pages.blocked:
+            graph.rate_limited = True
+            graph.unreadable.extend(batch[index:])
+            return found
+        deps = await fetch_required_items(session, mod_id)
+        if deps is None:
+            graph.unreadable.append(mod_id)
+            continue
+        graph.requires[mod_id] = deps
+        found.extend(deps)
+    return found
+
+
 async def resolve_dependencies(
     session: aiohttp.ClientSession, roots: list[int], max_lookups: int = MAX_DEPENDENCY_LOOKUPS
 ) -> DependencyGraph:
-    """Follow required items from the roots, level by level, reading each Workshop page at most once.
+    """Follow required items from the roots, level by level, looking each mod up at most once.
 
-    Pages are read one after another (see PageGate). Once Steam starts refusing them, the
-    remaining mods are reported as unreadable instead of being requested."""
+    With an API key a whole level is one request. Without one, Workshop pages are read one
+    after another (see PageGate); once Steam refuses them, the rest are reported as unreadable."""
     graph = DependencyGraph({}, [])
     seen: set[int] = set()
     level = list(dict.fromkeys(roots))
@@ -253,18 +352,9 @@ async def resolve_dependencies(
         batch, skipped = level[:budget], level[budget:]
         graph.unreadable.extend(skipped)
         seen.update(level)
-        next_level: list[int] = []
-        for index, mod_id in enumerate(batch):
-            if pages.blocked:
-                graph.rate_limited = True
-                graph.unreadable.extend(batch[index:])
-                return graph
-            deps = await fetch_required_items(session, mod_id)
-            if deps is None:
-                graph.unreadable.append(mod_id)
-                continue
-            graph.requires[mod_id] = deps
-            next_level.extend(d for d in deps if d not in seen and d not in next_level)
-        level = next_level
+        found = await _read_level(session, batch, graph)
+        if graph.rate_limited:
+            return graph
+        level = list(dict.fromkeys(d for d in found if d not in seen))
     graph.rate_limited = pages.blocked
     return graph

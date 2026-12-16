@@ -19,3 +19,9 @@ def fresh_page_gate(monkeypatch):
     gate = steam.PageGate(interval=0)
     monkeypatch.setattr(steam, "pages", gate)
     return gate
+
+
+@pytest.fixture(autouse=True)
+def no_api_key(monkeypatch):
+    """Tests use Workshop pages unless they set a key."""
+    monkeypatch.setattr(steam, "api_key", None)
