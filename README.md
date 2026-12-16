@@ -26,6 +26,7 @@ All commands need the *Manage Server* permission by default (adjustable in Serve
 | `/watch deps` | Re-check the required items of every watched mod and watch any that are missing |
 | `/watch remove <mod>` | Stop watching (autocompletes) |
 | `/watch list` | Show watched mods |
+| `/watch message [text]` | Text posted above every update notification, e.g. `@Modders` to ping a role. Run without text to remove it |
 | `/watch status` | Check that the bot is working: last and next check, whether Steam is answering, whether the notification channel still exists and has the needed permissions, and which mods are removed or hidden on Steam |
 
 If a mod is removed or hidden on Steam, the bot posts one warning and keeps watching.
@@ -54,6 +55,7 @@ State lives in SQLite at `$DATA_DIR/bot.db`.
 1. Create an application at the [Developer Portal](https://discord.com/developers/applications), add a bot, copy its token.
 2. No privileged intents are needed.
 3. Invite with scopes `bot` and `applications.commands`, and the permissions View Channel, Send Messages, Embed Links. If a channel overrides these, `/watch channel` says which ones are missing and where to allow them.
+   To ping a role with `/watch message`, either turn on *Allow anyone to @mention this role* for it, or also give the bot *Mention @everyone, @here, and All Roles*. The bot never pings `@everyone` or `@here`.
 4. Optional: put a link to this repository in the application's *Description* (General Information); Discord shows it on the bot's profile.
 
 ## Deploy on CapRover

@@ -59,6 +59,13 @@ def test_notifies_once_per_update(tmp_path, monkeypatch):
         await poller.run_once()
         assert len(channel.sent) == 1
         assert channel.sent[0]["embed"].description == "notes"
+        assert channel.sent[0]["content"] is None
+
+        await store.set_message(10, "<@&5> update!")
+        state["details"] = details(updated=300)
+        await poller.run_once()
+        assert channel.sent[1]["content"] == "<@&5> update!"
+        assert channel.sent[1]["allowed_mentions"].everyone is False
         assert (tmp_path / "hb").exists()
         await store.close()
 
