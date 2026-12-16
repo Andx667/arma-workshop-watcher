@@ -3,7 +3,7 @@ import asyncio
 import discord
 
 from bot import steam
-from bot.commands import build_status_embed, channel_health, permission_hint
+from bot.commands import build_status_embed, channel_health, permission_hint, unpingable_roles
 from bot.poller import Poller
 from bot.store import Store, WatchedMod
 
@@ -99,3 +99,58 @@ def test_permission_hint_names_missing_permissions_and_role():
     text = permission_hint(FakeChannel(5, ALL_PERMS), Guild(), ["Embed Links"])
     assert "**Embed Links**" in text and "View Channel" not in text
     assert "**arma-workshop-watcher** role" in text and "<#5>" in text
+
+
+class FakeRole:
+    def __init__(self, name, mentionable):
+        self.name = name
+        self.mentionable = mentionable
+
+
+class FakeMember:
+    def __init__(self, perms):
+        self.guild_permissions = perms
+
+
+class RoleGuild:
+    def __init__(self, roles, perms):
+        self.roles = roles
+        self.me = FakeMember(perms)
+
+    def get_role(self, role_id):
+        return self.roles.get(role_id)
+
+
+def test_unpingable_roles():
+    roles = {1: FakeRole("Modders", False), 2: FakeRole("Open", True)}
+    guild = RoleGuild(roles, discord.Permissions.none())
+    assert unpingable_roles(guild, None) == []
+    assert unpingable_roles(guild, "<@&1> <@&2> <@&1> <@&3> hi") == ["Modders"]
+    # A channel's overrides decide, not the server-wide permission.
+    channel = FakeChannel(5, discord.Permissions(mention_everyone=True))
+    assert unpingable_roles(guild, "<@&1>", channel) == []
+    assert unpingable_roles(RoleGuild(roles, discord.Permissions(mention_everyone=True)), "<@&1>") == []
+
+
+def test_message_is_stored_and_migrated(tmp_path):
+    async def scenario():
+        import aiosqlite
+
+        path = tmp_path / "db.sqlite"
+        async with aiosqlite.connect(path) as db:  # database from before the message existed
+            await db.executescript(
+                "CREATE TABLE guilds (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);"
+                "INSERT INTO guilds VALUES (10, 99);"
+            )
+        store = await Store.open(path)
+        assert await store.get_message(10) is None
+        await store.set_message(10, "<@&1> new update")
+        await store.set_message(11, "only a message")
+        assert await store.get_message(10) == "<@&1> new update"
+        assert await store.get_channel(10) == 99
+        assert await store.get_channel(11) is None
+        await store.set_message(10, None)
+        assert await store.get_message(10) is None
+        await store.close()
+
+    asyncio.run(scenario())

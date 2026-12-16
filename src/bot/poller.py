@@ -14,6 +14,8 @@ log = logging.getLogger(__name__)
 
 # While Steam keeps failing, the poll interval doubles up to this cap.
 MAX_BACKOFF_MINUTES = 60
+# The update message may ping users and roles, never @everyone or @here.
+UPDATE_MENTIONS = discord.AllowedMentions(everyone=False, users=True, roles=True)
 # Servers are told once Steam has been failing this long, and again when it recovers.
 OUTAGE_NOTICE_SECONDS = 3600
 
@@ -142,7 +144,13 @@ class Poller:
             required_by = await self.store.required_by(sub.guild_id, details.id)
             embed = build_update_embed(details, changelog, presets, sub.file_size, required_by)
             try:
-                await self._send(sub.channel_id, sub.guild_id, embed=embed)
+                await self._send(
+                    sub.channel_id,
+                    sub.guild_id,
+                    content=sub.notify_message,
+                    embed=embed,
+                    allowed_mentions=UPDATE_MENTIONS,
+                )
             except Exception:
                 # Transient failure: leave last_updated alone so the next poll retries.
                 log.exception("Could not notify guild %s about mod %s", sub.guild_id, details.id)
